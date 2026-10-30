@@ -115,7 +115,7 @@ describe("production Tool Access upgrade migration", () => {
   });
 
   it("blocks every 0.11.0 tool on the first list and calls after a customized 0.10.0 profile upgrade", async () => {
-    assert.deepEqual(introducedInCurrentRelease.sort(), ["getUnsubscribeInfo", "repairFolder", "searchByThread", "updateDraft"]);
+    assert.deepEqual(introducedInCurrentRelease.sort(), ["getAttachmentContent", "getUnsubscribeInfo", "repairFolder", "searchByThread", "updateDraft"]);
     const previous = loadPrivacyRuntime({
       legacy: true,
       schemaTransform: source => source.replace("return definitions;",

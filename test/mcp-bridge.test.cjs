@@ -10,16 +10,100 @@ const {
   buildConnectionDiscoveryErrorMessage,
   compactToolResultJsonText,
   clearConnectionCache,
-  ATTACHMENT_TOOLS,
+  ATTACHMENT_TOOL_FIELDS,
   discoverConnectionInfo,
+  handleMessage,
   inlineAttachmentPaths,
   isSensitiveFilePath,
   isValidAuthToken,
+  readBridgeConfig,
   readConnectionInfo,
 } = require('./helpers/bridge.cjs');
 const { makeAllowedTempDir } = require('./helpers/fixture-dir.cjs');
 const { loadToolSchema } = require('./helpers/tool-schema.cjs');
+const { loadPrivacyRuntime } = require('./helpers/privacy-access.cjs');
 const WINDOWS_TEMP_SUBDIR = path.join('AppData', 'Local', 'Temp');
+
+describe('inline-only attachments', () => {
+  const flag = 'THUNDERBIRD_MCP_INLINE_ATTACHMENTS_ONLY';
+  const inline = { name: 'file.txt', base64: 'QQ==' };
+  const image = { cid: 'logo', ...inline };
+  const rejectFs = new Proxy({}, { get: (_, key) => assert.fail(`Unexpected filesystem access: ${String(key)}`) });
+
+  it('accepts 1 and true, and warns about other nonempty values', () => {
+    const warnings = [];
+    for (const [value, expected] of [['1', true], ['true', true], ['', false], [undefined, false], ['TRUE', false], ['0', false]]) {
+      assert.equal(readBridgeConfig({ [flag]: value }, warning => warnings.push(warning)).inlineOnly, expected);
+    }
+    assert.equal(warnings.length, 2);
+    warnings.forEach(warning => assert.match(warning, new RegExp(flag)));
+  });
+
+  it('refuses paths for every registered field before touching the filesystem', async () => {
+    const filePath = '/tmp/thunderbird-mcp/message/file.txt';
+    for (const fields of ATTACHMENT_TOOL_FIELDS.values()) {
+      for (const field of fields) {
+        const entry = field === 'inlineImages' ? { cid: 'logo', path: filePath } : filePath;
+        const args = { [field]: [entry] };
+        await assert.rejects(inlineAttachmentPaths(args, { fields, fsImpl: rejectFs, inlineOnly: true }), new RegExp(flag));
+      }
+    }
+  });
+
+  it('treats null attachments as absent and lets the extension validate inline objects', async () => {
+    const fields = ['attachments', 'addAttachments', 'inlineImages'];
+    const options = { fields, fsImpl: rejectFs, inlineOnly: true };
+    const args = { attachments: null, addAttachments: null, inlineImages: [image] };
+    const expected = structuredClone(args);
+    await inlineAttachmentPaths(args, options);
+    assert.deepEqual(args, expected);
+    const attachments = [inline];
+    const inlineArgs = { attachments, addAttachments: attachments, inlineImages: [image] };
+    await inlineAttachmentPaths(inlineArgs, options);
+    assert.equal(inlineArgs.attachments, attachments);
+    assert.equal(inlineArgs.addAttachments[0], inline);
+    assert.equal(inlineArgs.inlineImages[0], image);
+    await assert.rejects(inlineAttachmentPaths({ inlineImages: null }, options), /inlineImages must be an array/);
+  });
+
+  it('filters the real tools/list without adding titles or rewriting other fields', async () => {
+    const runtime = loadPrivacyRuntime();
+    const raw = await runtime.http('tools/list');
+    const listRequest = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    assert.equal(await handleMessage(listRequest, undefined, async () => raw), raw);
+    const response = await handleMessage(listRequest, readBridgeConfig({ [flag]: 'true' }), async () => raw);
+    const titleCount = value => (JSON.stringify(value).match(/"title":/g) ?? []).length;
+    assert.equal(titleCount(response), titleCount(raw));
+    assert.deepEqual(response.result.tools.map(tool => tool.name), raw.result.tools.map(tool => tool.name));
+    for (const tool of response.result.tools) {
+      const original = raw.result.tools.find(item => item.name === tool.name);
+      assert.equal(tool.description, original.description);
+      const fields = ATTACHMENT_TOOL_FIELDS.get(tool.name);
+      if (!fields) {
+        assert.deepEqual(tool, original);
+        continue;
+      }
+      for (const field of fields) {
+        const schema = tool.inputSchema.properties[field];
+        const originalSchema = original.inputSchema.properties[field];
+        if (field === 'inlineImages') {
+          assert.deepEqual(schema.items.required, ['cid', 'base64']);
+          assert.ok(!Object.hasOwn(schema.items.properties, 'path'));
+          assert.ok(!Object.hasOwn(schema.items, 'oneOf'));
+        } else {
+          assert.deepEqual(schema.items, originalSchema.items.oneOf.find(branch => branch.type === 'object'));
+          assert.match(schema.description, /inline base64|inline objects/i);
+        }
+      }
+    }
+    const inlineImages = structuredClone(raw.result.tools.find(tool => tool.name === 'sendMail').inputSchema.properties.inlineImages);
+    inlineImages.items.additionalProperties = true;
+    const unexpected = { name: 'sendMail', inputSchema: { properties: { attachments: { type: 'string' }, inlineImages } } };
+    const unfamiliar = await handleMessage(listRequest,
+      readBridgeConfig({ [flag]: '1' }), async () => ({ result: { tools: [unexpected] } }));
+    assert.deepEqual(unfamiliar.result.tools, [unexpected]);
+  });
+});
 
 function makeTempRoot() {
   return makeAllowedTempDir('tb-mcp-bridge-');
@@ -209,16 +293,13 @@ describe('Tool result serialization', () => {
 });
 
 describe('Bridge attachment tool routing', () => {
-  it('routes dryRunCompose through the same attachment handling as sendMail', () => {
-    for (const name of ['sendMail', 'saveDraft', 'replyToMessage', 'forwardMessage', 'dryRunCompose']) {
-      assert.ok(ATTACHMENT_TOOLS.has(name), `${name} must be inlined by the bridge`);
+  it('routes each production attachment argument through bridge inlining', () => {
+    const fields = ['attachments', 'inlineImages', 'addAttachments'];
+    for (const tool of loadToolSchema().buildTools()) {
+      const attachmentFields = fields.filter(field => tool.inputSchema.properties[field]);
+      assert.deepEqual(ATTACHMENT_TOOL_FIELDS.get(tool.name) || [], attachmentFields, tool.name);
     }
-  });
-
-  it('lists every production tool that accepts attachments', () => {
-    const names = new Set(loadToolSchema().buildTools().filter(tool => tool.inputSchema.properties.attachments).map(tool => tool.name));
-    assert.ok(names.has('sendMail') && names.has('dryRunCompose'));
-    for (const name of names) assert.ok(ATTACHMENT_TOOLS.has(name), `${name} accepts attachments but is not in ATTACHMENT_TOOLS`);
+    assert.deepEqual(ATTACHMENT_TOOL_FIELDS.get('updateDraft'), ['addAttachments']);
   });
 });
 
@@ -246,6 +327,69 @@ describe('Bridge attachment path policy', () => {
       }
     );
     assert.deepEqual(args.attachments, [sensitivePath]);
+  });
+
+  it('preserves inline image metadata and only forwards image MIME guesses', async () => {
+    const png = path.join(root, 'photo.png');
+    const pdf = path.join(root, 'report.pdf');
+    for (const file of [png, pdf]) fs.writeFileSync(file, 'image fixture');
+    const args = { attachments: [pdf], inlineImages: [
+      { path: png, cid: 'logo' },
+      { path: pdf, cid: 'banner', name: 'banner.gif', contentType: 'image/gif' },
+      { path: pdf, cid: 'no-guess' },
+    ] };
+    await inlineAttachmentPaths(args, { fields: ['attachments', 'inlineImages'] });
+    const base64 = Buffer.from('image fixture').toString('base64');
+    assert.deepEqual(args.attachments, [{ name: 'report.pdf', contentType: 'application/pdf', base64 }]);
+    assert.deepEqual(args.inlineImages, [
+      { cid: 'logo', name: 'photo.png', contentType: 'image/png', base64 },
+      { cid: 'banner', name: 'banner.gif', contentType: 'image/gif', base64 },
+      { cid: 'no-guess', name: 'report.pdf', base64 },
+    ]);
+  });
+
+  it('rejects inlineImages strings and excess combined parts before touching the filesystem', async () => {
+    const options = {
+      fields: ['attachments', 'inlineImages'],
+      fsImpl: new Proxy({}, { get() { assert.fail('unexpected filesystem access'); } }),
+    };
+    for (const inlineImages of ['[]', '{"path":"photo.png"}', {}, null]) {
+      await assert.rejects(inlineAttachmentPaths({ inlineImages }, options), /inlineImages must be an array/);
+    }
+    const attachments = Array(20).fill('/photos/photo.png');
+    const inlineImages = [{ cid: 'photo', path: '/photos/photo.png' }];
+    await assert.rejects(inlineAttachmentPaths({ attachments, inlineImages }, options), /21 exceeds the 20/);
+  });
+
+  it('shares the byte budget across attachments and inline images before opening a file', async () => {
+    const fields = ['attachments', 'inlineImages'];
+    const size = 17 * 1024 * 1024;
+    const files = ['first.txt', 'second.txt', 'photo.png'].map(name => {
+      const file = path.join(root, name);
+      fs.writeFileSync(file, '');
+      fs.truncateSync(file, size);
+      return file;
+    });
+    const fsImpl = { ...fs, promises: { ...fs.promises, open() { assert.fail('unexpected file open'); } } };
+    const attachments = files.slice(0, 2);
+    const inlineImages = [{ cid: 'photo', path: files[2] }];
+    await assert.rejects(inlineAttachmentPaths({ attachments, inlineImages }, { fields, fsImpl }), /50 MB aggregate/);
+  });
+
+  it('checks inline image paths against the same sensitive-path and hard-link rules', async t => {
+    const options = { fields: ['attachments', 'inlineImages'] };
+    const check = file => inlineAttachmentPaths({ inlineImages: [{ cid: 'photo', path: file }] }, options);
+    await assert.rejects(check(path.join(root, '.ssh', 'id_rsa')), /Sensitive attachment path blocked/);
+    const file = path.join(root, 'photo.png');
+    const alias = path.join(root, 'alias.png');
+    fs.writeFileSync(file, 'linked image');
+    try {
+      fs.linkSync(file, alias);
+    } catch (error) {
+      if (['EPERM', 'EACCES', 'ENOTSUP', 'EXDEV'].includes(error.code)) return t.skip(`hard links unavailable: ${error.code}`);
+      throw error;
+    }
+    await assert.rejects(check(alias), /Attachment has multiple hard links/);
   });
 
   it('uses the same normalized deny-list rules for Windows paths', () => {
@@ -681,6 +825,74 @@ describe('Bridge attachment path policy', () => {
       inline,
     ]);
   });
+
+  for (const {
+    label, platform = 'win32', pathDev = 0, freshDev = pathDev, openedDev = 1,
+    pathIno = 7, openedIno = pathIno, identityDev = 1, identityIno = pathIno,
+    expectedOpens = 1, accepted = false,
+  } of [
+    { label: 'accepts Windows path dev 0 with matching descriptor volume and inode', expectedOpens: 2, accepted: true },
+    { label: 'rejects Windows path dev 0 with matching inode on different descriptor volumes', expectedOpens: 2, openedDev: 2 },
+    { label: 'rejects Windows path dev 0 with a different opened inode', expectedOpens: 2, openedIno: 8 },
+    { label: 'rejects Windows path dev 0 if the identity descriptor inode differs from the path inode', identityIno: 8 },
+    { label: 'rejects Windows path dev 0 if the identity descriptor supplies no volume ID', identityDev: 0 },
+    { label: 'rejects Windows path dev changes between path stats', freshDev: 1 },
+    { label: 'rejects Windows mismatched nonzero device IDs', pathDev: 2 },
+    { label: 'rejects Windows dev 0 from the descriptor only', pathDev: 1, openedDev: 0 },
+    { label: 'rejects Windows inode 0 even when both stats agree', pathDev: 1, pathIno: 0, expectedOpens: 0 },
+    { label: 'rejects Linux path dev 0 with a matching opened inode', platform: 'linux' },
+    { label: 'rejects macOS path dev 0 with a matching opened inode', platform: 'darwin' },
+  ]) {
+    it(label, async () => {
+      const file = path.join(root, 'report.txt');
+      const contents = 'attachment contents';
+      fs.writeFileSync(file, contents);
+      const realPath = fs.realpathSync.native(file);
+      let pathStats = 0;
+      const opened = [];
+      const fsImpl = {
+        ...fs,
+        promises: {
+          ...fs.promises,
+          async lstat(filePath) {
+            const stat = await fs.promises.lstat(filePath);
+            return Object.assign(stat, { dev: pathStats++ === 0 ? pathDev : freshDev, ino: pathIno });
+          },
+          async open(filePath, flags) {
+            const isIdentity = platform === 'win32' && pathDev === 0 && opened.length === 0;
+            const entry = { filePath, stated: false, closed: false };
+            opened.push(entry);
+            const handle = await fs.promises.open(filePath, flags);
+            return {
+              fd: handle.fd,
+              async stat() {
+                entry.stated = true;
+                const stat = await handle.stat();
+                return Object.assign(stat, { dev: isIdentity ? identityDev : openedDev, ino: isIdentity ? identityIno : openedIno });
+              },
+              read(...args) {
+                assert.ok(accepted && !isIdentity, 'only a verified read descriptor may supply attachment bytes');
+                return handle.read(...args);
+              },
+              async close() {
+                await handle.close();
+                entry.closed = true;
+              },
+            };
+          },
+        },
+      };
+      const args = { attachments: [file] };
+      const result = inlineAttachmentPaths(args, { platform, fsImpl });
+      if (accepted) {
+        await result;
+        assert.equal(args.attachments[0].base64, Buffer.from(contents).toString('base64'));
+      } else {
+        await assert.rejects(result, /Attachment changed after validation/);
+      }
+      assert.deepEqual(opened, Array.from({ length: expectedOpens }, () => ({ filePath: realPath, stated: true, closed: true })));
+    });
+  }
 
   it('refuses hard-linked files at check time', async (t) => {
     const file = path.join(root, 'report.txt');
@@ -1454,12 +1666,15 @@ describe('Bridge discovery', () => {
     const content = Buffer.from(JSON.stringify({ port: 21000, token: 'a'.repeat(64), pid: 4242 }));
 
     // In-memory win32 filesystem; `resolve` stands in for the native resolver.
-    function makeWindowsDiscoveryOptions(resolve, { statIno = 7, env = {} } = {}) {
+    function makeWindowsDiscoveryOptions(resolve, { statIno = 7, statDev = 1, identityDev = 1, env = {} } = {}) {
       const opened = [];
+      const stated = [];
+      const closed = [];
+      const firstFd = 3;
       let position = 0;
       const realpathSync = () => assert.fail('the native resolver must be used');
       realpathSync.native = resolve;
-      const fileStat = ino => ({ isFile: () => true, size: content.length, dev: 1, ino, uid: 0, mode: 0o666 });
+      const fileStat = (ino, dev) => ({ isFile: () => true, size: content.length, dev, ino, uid: 0, mode: 0o666 });
       const options = makeTestOptions(root, {
         platform: 'win32',
         uid: null,
@@ -1470,18 +1685,23 @@ describe('Bridge discovery', () => {
         fsImpl: {
           constants: fs.constants,
           realpathSync,
-          openSync(filePath) { opened.push(filePath); position = 0; return 3; },
-          fstatSync: () => fileStat(7),
-          statSync: () => fileStat(statIno),
+          openSync(filePath) {
+            const fd = firstFd + opened.length;
+            opened.push(filePath);
+            return fd;
+          },
+          fstatSync(fd) { stated.push(fd); return fileStat(7, fd === firstFd ? 1 : identityDev); },
+          statSync: () => fileStat(statIno, statDev),
           readSync(fd, buffer, offset) {
+            assert.equal(fd, firstFd);
             const count = content.copy(buffer, offset, position);
             position += count;
             return count;
           },
-          closeSync() {},
+          closeSync(fd) { closed.push(fd); },
         },
       });
-      return { options, opened };
+      return { options, opened, stated, closed, firstFd };
     }
 
     function reasonFor(result) {
@@ -1529,6 +1749,24 @@ describe('Bridge discovery', () => {
       assert.equal(result.candidates.length, 0);
       assert.match(reasonFor(result), /changed while being opened/);
     });
+
+    for (const { label, accepted = false, ...overrides } of [
+      { label: 'accepts matching descriptor identities', accepted: true },
+      { label: 'refuses a different descriptor volume with the same inode', identityDev: 2 },
+      { label: 'refuses an identity descriptor without a volume ID', identityDev: 0 },
+      { label: 'refuses a different path inode even when the descriptor identities match', statIno: 8 },
+    ]) {
+      it(`${label} when Windows path stat reports dev 0`, () => {
+        const { options, opened, stated, closed, firstFd } = makeWindowsDiscoveryOptions(expandShortNames, { statDev: 0, ...overrides });
+        const result = discoverConnectionInfo(options);
+        assert.equal(result.candidates.length, accepted ? 1 : 0);
+        if (!accepted) assert.match(reasonFor(result), /changed while being opened/);
+        const identityFd = firstFd + 1;
+        assert.deepEqual(opened, [candidate, expandShortNames(candidate)]);
+        assert.deepEqual(stated, [firstFd, identityFd]);
+        assert.deepEqual(closed, [identityFd, firstFd]);
+      });
+    }
 
     for (const [code, reason] of [['ESRCH', /process is not running/], ['EPERM', /belongs to another user/]]) {
       it(`skips a confined file whose process check fails with ${code}`, () => {

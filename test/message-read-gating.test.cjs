@@ -43,21 +43,49 @@ function loadRead(options = {}) {
   Object.assign(calls, { parts: [], copies: [], files: [], dirs: 0, writes: 0, displayed: 0, logs: [] });
   const originalFind = api.findMessage;
   api.findMessage = (...args) => access.account ? originalFind(...args) : { error: "Account access denied" };
+  api.readLocatedMessage = location => access.account ? originalFind(location.id) : { error: "Account access denied" };
   api.isToolEnabled = name => !access.disabled.has(name);
   api.isPrivacyOptInEnabled = () => access.allowed;
   api.getUserTags = () => [];
   api.getConfiguredGetMessagesLimit = () => 20;
   api.console = { error: (...args) => calls.logs.push(args) };
   const importModule = api.ChromeUtils.importESModule;
+  const display = { header: null };
+  const messageBrowser = { contentWindow: { get gMessage() { return display.header; } } };
+  const document = { getElementById: id => id === "messageBrowser" ? messageBrowser : tabmail };
+  const requestDisplay = hdr => {
+    calls.displayed++;
+    if (!options.deferDisplay) display.header = hdr;
+  };
+  const tabmail = {
+    tabInfo: [{ chromeBrowser: { contentWindow: { messageBrowser } } }],
+    openTab(name, { msgHdr }) {
+      requestDisplay(msgHdr);
+      const tab = { mode: { name }, get message() { return display.header; } };
+      this.tabInfo.push(tab);
+      return tab;
+    },
+  };
   api.ChromeUtils.importESModule = url => url.includes("MailUtils") ? {
     MailUtils: {
-      displayMessageInFolderTab() { calls.displayed++; },
-      openMessageInNewWindow() { calls.displayed++; },
+      displayMessageInFolderTab: requestDisplay,
+      openMessageInNewWindow(hdr) {
+        requestDisplay(hdr);
+        return { document };
+      },
     },
   } : importModule(url);
   const messageService = api.MailServices.messageServiceFromURI;
   api.MailServices.messageServiceFromURI = uri => ({ ...messageService(uri), getUrlForUri: () => ({ spec: "mailbox://fixture" }) });
-  api.Services.wm = { getMostRecentWindow: () => ({ document: { getElementById: () => ({ openTab() { calls.displayed++; } }) } }) };
+  api.Services.wm = { getMostRecentWindow: () => ({ document }) };
+  api.refreshTimer = (ms, notify) => {
+    display.poll = () => { h.clock.now += ms; notify(); };
+    return { cancel() {} };
+  };
+  h.display = display;
+  h.hdr = originalFind().msgHdr;
+  h.hdr.folder.URI = "mailbox://fixture/folder";
+  h.hdr.messageKey = 1;
   api.Services.dirsvc = { get: () => file("/tmp/mock") };
   api.Ci.nsIFile = { DIRECTORY_TYPE: 1, NORMAL_FILE_TYPE: 0 };
   function file(filePath) {
@@ -278,8 +306,22 @@ describe("shared raw transport bounds", () => {
     const hdr = h.api.findMessage().msgHdr;
     hdr.flags |= h.api.Ci.nsMsgMessageFlags.Partial;
     await assert.rejects(h.api.readCompleteRawMessage(hdr, { allowDownload: false }), /Complete local message unavailable/);
+    await assert.rejects(h.api.readCompleteRawMessage(hdr), /Complete local message unavailable/);
     assert.equal(h.calls.rawOpenAttempts, 0);
     assert.equal(h.calls.rawFetches.length, 0);
+  });
+  it("streams a complete remote body when the local copy is both Offline and Partial", async () => {
+    const h = loadRead({ serverType: "imap", offline: true, raw: CLEAR.slice(0, -4), fetchChunks: [CLEAR] });
+    const { api, calls } = h;
+    const flags = api.Ci.nsMsgMessageFlags;
+    flags.Partial = 0x400;
+    const hdr = api.findMessage().msgHdr;
+    hdr.flags = flags.Offline | flags.Partial;
+    await assert.rejects(api.readCompleteRawMessage(hdr, { allowDownload: false }), /Complete local message unavailable/);
+    assert.equal(calls.rawFetches.length, 0);
+    assert.equal((await h.get({ raw: true })).rawSource, CLEAR);
+    assert.equal(calls.rawOpenAttempts, 0);
+    assert.equal(calls.rawFetches.length, 1);
   });
   for (const serverType of ["none", "pop3", "imap", "owl", "ews"]) {
     for (const extra of [0, 1]) {
@@ -316,10 +358,22 @@ describe("shared raw transport bounds", () => {
       assert.equal((await h.get({ raw: true })).rawSource, raw);
     });
   }
+  const binaryMessage = "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n\xff\0\r";
+  for (const serverType of ["none", "imap"]) {
+    it(`preserves a trailing binary 0x0D on a stored ${serverType} message`, async () => {
+      for (const envelope of ["", "From - Thu Dec 3 2026 12:00:00\r\n"]) {
+        const h = loadRead({ raw: envelope + binaryMessage, serverType, offline: true, allowed: true });
+        assert.equal((await h.get({ raw: true })).rawSource, binaryMessage);
+        assert.equal(h.calls.rawOpens, 1);
+        assert.equal(h.calls.rawFetches.length, 0);
+      }
+    });
+  }
   for (const started of [false, true]) {
     it(`cancels timeout ${started ? "after" : "before"} onStart, ignores late callbacks`, async () => {
       const h = loadRead({ uncached: true, deferFetch: true });
       const promise = h.get({ raw: true });
+      await flush();
       if (started) h.calls.startFetch();
       h.calls.timers[0].callback.notify();
       assert.match((await promise).error, /deadline exceeded/);
@@ -335,6 +389,7 @@ describe("shared raw transport bounds", () => {
   it("checks the absolute deadline even when timer delivery is delayed", async () => {
     const h = loadRead({ uncached: true, deferFetch: true });
     const promise = h.get();
+    await flush();
     h.calls.startFetch();
     h.clock.now += TIME;
     h.calls.deliverRaw(CLEAR);
@@ -368,6 +423,7 @@ describe("whole read deadline and late native callbacks", () => {
   it("does not reset the deadline after raw retrieval or MIME parsing", async () => {
     const h = loadRead({ uncached: true, deferFetch: true, deferMime: true });
     const promise = h.get();
+    await flush();
     h.calls.startFetch();
     h.clock.now += 80000;
     h.calls.deliverRaw(CLEAR);
@@ -418,6 +474,7 @@ describe("batch deadline, output budgets, and current permissions", () => {
   it("shares 120 seconds across items and reports timeout plus not-attempted entries", async () => {
     const h = loadRead({ uncached: true, deferFetch: true });
     const promise = h.batch(3, true);
+    await flush();
     h.calls.startFetch();
     h.clock.now += 80000;
     h.calls.deliverRaw(CLEAR);
@@ -488,6 +545,7 @@ describe("batch deadline, output budgets, and current permissions", () => {
     it(`rechecks earlier results when ${kind} is revoked during a later item`, async () => {
       const h = loadRead({ raw: ENCRYPTED, allowed: true, uncached: true, deferFetch: true });
       const promise = h.batch(2, true);
+      await flush();
       h.calls.startFetch(); h.calls.deliverRaw(ENCRYPTED); h.calls.stopFetch();
       await flush();
       assert.equal(h.calls.rawFetches.length, 2);
@@ -501,6 +559,49 @@ describe("batch deadline, output budgets, and current permissions", () => {
 });
 
 describe("display and automatic draft entrypoints", () => {
+  for (const mode of ["3pane", "tab", "window"]) {
+    it(`reads back the requested message before confirming display in ${mode}`, async () => {
+      const h = loadRead({ deferDisplay: true });
+      const pending = h.api.displayMessage(h.hdr.messageId, "folder", mode);
+      await flush();
+      assert.equal(h.calls.displayed, 1);
+      assert.equal(typeof h.display.poll, "function");
+      h.display.header = h.hdr;
+      h.display.poll();
+      const result = await pending;
+      assert.equal(result.success, true, result.error);
+      assert.equal(result.displayedMessageId, h.hdr.messageId);
+    });
+  }
+
+  for (const wrongHeader of [false, true]) {
+    it(`times out when the tab shows ${wrongHeader ? "a different" : "no"} message`, async () => {
+      const h = loadRead({ deferDisplay: true });
+      const pending = h.api.displayMessage(h.hdr.messageId, "folder", "tab");
+      await flush();
+      if (wrongHeader) h.display.header = { ...h.hdr, messageId: "different@example.test" };
+      h.clock.now += 5000;
+      h.display.poll();
+      const result = await pending;
+      assert.match(result.error, /did not show the requested message within|shows a different message/);
+      assert.equal(result.displayedMessageId, undefined);
+    });
+  }
+
+  for (const kind of ["tool", "account"]) {
+    it(`rechecks ${kind} access after waiting for the displayed message`, async () => {
+      const h = loadRead({ deferDisplay: true });
+      const pending = h.api.displayMessage(h.hdr.messageId, "folder", "window");
+      await flush();
+      revoke(h, kind);
+      h.display.header = h.hdr;
+      h.display.poll();
+      const result = await pending;
+      assert.match(result.error, /disabled|access denied/);
+      assert.equal(result.displayedMessageId, undefined);
+    });
+  }
+
   for (const raw of [ENCRYPTED, UNKNOWN]) {
     for (const mode of ["3pane", "tab", "window"]) {
       it(`refuses protected/unknown display before UI, ${mode}, ${raw.slice(14, 30)}`, async () => {

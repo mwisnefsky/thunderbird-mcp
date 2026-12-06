@@ -139,6 +139,7 @@ retryServerBtn.addEventListener("click", async () => {
 });
 // END OPTIONS SERVER STATUS
 
+// BEGIN OPTIONS AUTHENTICATION
 function updateStableAuthTokenControls() {
   stableAuthTokenControls.hidden = !useStableAuthTokenCheckbox.checked;
 }
@@ -170,11 +171,15 @@ async function saveStableAuthTokenValue(value, successMessage = "Saved.") {
   const stableAuthToken = value.trim();
   setStableAuthTokenStatus("Saving...");
   const result = await browser.mcpServer.setStableAuthToken(stableAuthToken);
-  if (result.error) {
-    setStableAuthTokenStatus(result.error, true);
+  // A listener failure can change the active token display. Validation
+  // errors return before the listener is touched, so keep the edit intact.
+  if (typeof result.success === "boolean") {
+    await Promise.all([loadAuthenticationConfig({ preserveStableInput: !result.success }), loadServerInfo()]);
+  }
+  if (!result.success) {
+    setStableAuthTokenStatus(result.error || "Failed to save the stable token.", true);
     return false;
   }
-  stableAuthTokenInput.value = result.stableAuthToken || "";
   setStableAuthTokenStatus(successMessage);
   return true;
 }
@@ -203,7 +208,7 @@ async function generateAndStoreStableAuthToken(successMessage) {
   updateStableAuthTokenControls();
 }
 
-async function loadAuthenticationConfig() {
+async function loadAuthenticationConfig({ preserveStableInput = false } = {}) {
   try {
     const [current, stable] = await Promise.all([
       browser.mcpServer.getCurrentAuthToken(),
@@ -214,11 +219,15 @@ async function loadAuthenticationConfig() {
     copyAuthTokenStatus.textContent = "";
     copyAuthTokenStatus.className = "save-status";
 
-    stableAuthTokenInput.value = stable.stableAuthToken || "";
-    useStableAuthTokenCheckbox.checked = !!stableAuthTokenInput.value;
-    updateStableAuthTokenControls();
+    if (!preserveStableInput) {
+      stableAuthTokenInput.value = stable.stableAuthToken || "";
+      useStableAuthTokenCheckbox.checked = !!stableAuthTokenInput.value;
+      updateStableAuthTokenControls();
+    }
     setStableAuthTokenStatus("");
   } catch (e) {
+    currentAuthTokenInput.value = "";
+    copyAuthTokenBtn.disabled = true;
     copyAuthTokenStatus.textContent = "Error loading token: " + e.message;
     copyAuthTokenStatus.className = "save-status error";
     setStableAuthTokenStatus("Error loading setting: " + e.message, true);
@@ -271,6 +280,8 @@ generateStableAuthTokenBtn.addEventListener("click", async () => {
 regenerateStableAuthTokenBtn.addEventListener("click", async () => {
   await generateAndStoreStableAuthToken("Regenerated and saved.");
 });
+
+// END OPTIONS AUTHENTICATION
 
 // BEGIN OPTIONS ACCOUNT ACCESS
 async function loadAccountAccess() {
@@ -619,82 +630,72 @@ saveSkipReviewBtn.addEventListener("click", async () => {
   saveSkipReviewBtn.disabled = false;
 });
 
-const allowFilterSendActionsCheckbox = document.getElementById("allowFilterSendActions");
-const saveFilterSendActionsBtn = document.getElementById("saveFilterSendActionsBtn");
-const saveFilterSendActionsStatus = document.getElementById("saveFilterSendActionsStatus");
-
-async function loadFilterSendActionsPref() {
-  allowFilterSendActionsCheckbox.checked = false;
-  allowFilterSendActionsCheckbox.disabled = true;
-  saveFilterSendActionsBtn.disabled = true;
-  try {
-    const { allowFilterSendActions } = await browser.mcpServer.getAllowFilterSendActions();
-    allowFilterSendActionsCheckbox.checked = allowFilterSendActions === true;
-    allowFilterSendActionsCheckbox.disabled = false;
-    saveFilterSendActionsBtn.disabled = false;
-    saveFilterSendActionsStatus.textContent = "";
-  } catch (e) {
-    saveFilterSendActionsStatus.textContent = "Error loading setting: " + e.message;
-    saveFilterSendActionsStatus.className = "save-status error";
-  }
-}
-
-saveFilterSendActionsBtn.addEventListener("click", async () => {
-  saveFilterSendActionsBtn.disabled = true;
-  saveFilterSendActionsStatus.textContent = "Saving...";
-  saveFilterSendActionsStatus.className = "save-status";
-  try {
-    const result = await browser.mcpServer.setAllowFilterSendActions(allowFilterSendActionsCheckbox.checked);
-    if (result.error) {
-      saveFilterSendActionsStatus.textContent = result.error;
-      saveFilterSendActionsStatus.className = "save-status error";
-    } else {
-      saveFilterSendActionsStatus.textContent = "Saved.";
+// BEGIN OPTIONS OPT-IN PREFERENCE
+function bindOptInPreference({ key, buttonId, statusId, read, write }) {
+  const checkbox = document.getElementById(key);
+  const button = document.getElementById(buttonId);
+  const status = document.getElementById(statusId);
+  const statusClass = "save-status";
+  const errorClass = "save-status error";
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = "Saving...";
+    status.className = statusClass;
+    try {
+      const { error } = await write(checkbox.checked);
+      status.textContent = error || "Saved.";
+      if (error) status.className = errorClass;
+    } catch (e) {
+      status.textContent = "Error: " + e.message;
+      status.className = errorClass;
     }
-  } catch (e) {
-    saveFilterSendActionsStatus.textContent = "Error: " + e.message;
-    saveFilterSendActionsStatus.className = "save-status error";
-  }
-  saveFilterSendActionsBtn.disabled = false;
+    button.disabled = false;
+  });
+  return async () => {
+    checkbox.checked = false;
+    checkbox.disabled = true;
+    button.disabled = true;
+    try {
+      const settings = await read();
+      if (settings.error) throw new Error(settings.error);
+      checkbox.checked = settings[key] === true;
+      checkbox.disabled = false;
+      button.disabled = false;
+      status.textContent = "";
+      status.className = statusClass;
+    } catch (e) {
+      status.textContent = "Error loading setting: " + e.message;
+      status.className = errorClass;
+    }
+  };
+}
+// END OPTIONS OPT-IN PREFERENCE
+
+// BEGIN OPTIONS ATTENDEE-FREE EVENTS
+const loadAttendeeFreeEventsPref = bindOptInPreference({
+  key: "allowSkipReviewAttendeeFreeEvents",
+  buttonId: "saveAttendeeFreeEventsBtn",
+  statusId: "saveAttendeeFreeEventsStatus",
+  read: () => browser.mcpServer.getAllowSkipReviewAttendeeFreeEvents(),
+  write: value => browser.mcpServer.setAllowSkipReviewAttendeeFreeEvents(value),
 });
+// END OPTIONS ATTENDEE-FREE EVENTS
+
+const loadFilterSendActionsPref = bindOptInPreference({
+  key: "allowFilterSendActions",
+  buttonId: "saveFilterSendActionsBtn",
+  statusId: "saveFilterSendActionsStatus",
+  read: () => browser.mcpServer.getAllowFilterSendActions(),
+  write: value => browser.mcpServer.setAllowFilterSendActions(value),
+});
+
 // BEGIN OPTIONS CONTACT WRITES
-const allowContactWritesCheckbox = document.getElementById("allowContactWrites");
-const saveContactWritesBtn = document.getElementById("saveContactWritesBtn");
-const saveContactWritesStatus = document.getElementById("saveContactWritesStatus");
-
-async function loadContactWritesPref() {
-  allowContactWritesCheckbox.checked = false;
-  allowContactWritesCheckbox.disabled = true;
-  saveContactWritesBtn.disabled = true;
-  try {
-    const { allowContactWrites } = await browser.mcpServer.getAllowContactWrites();
-    allowContactWritesCheckbox.checked = allowContactWrites === true;
-    allowContactWritesCheckbox.disabled = false;
-    saveContactWritesBtn.disabled = false;
-    saveContactWritesStatus.textContent = "";
-  } catch (e) {
-    saveContactWritesStatus.textContent = "Error loading setting: " + e.message;
-    saveContactWritesStatus.className = "save-status error";
-  }
-}
-
-saveContactWritesBtn.addEventListener("click", async () => {
-  saveContactWritesBtn.disabled = true;
-  saveContactWritesStatus.textContent = "Saving...";
-  saveContactWritesStatus.className = "save-status";
-  try {
-    const result = await browser.mcpServer.setAllowContactWrites(allowContactWritesCheckbox.checked);
-    if (result.error) {
-      saveContactWritesStatus.textContent = result.error;
-      saveContactWritesStatus.className = "save-status error";
-    } else {
-      saveContactWritesStatus.textContent = "Saved.";
-    }
-  } catch (e) {
-    saveContactWritesStatus.textContent = "Error: " + e.message;
-    saveContactWritesStatus.className = "save-status error";
-  }
-  saveContactWritesBtn.disabled = false;
+const loadContactWritesPref = bindOptInPreference({
+  key: "allowContactWrites",
+  buttonId: "saveContactWritesBtn",
+  statusId: "saveContactWritesStatus",
+  read: () => browser.mcpServer.getAllowContactWrites(),
+  write: value => browser.mcpServer.setAllowContactWrites(value),
 });
 // END OPTIONS CONTACT WRITES
 // BEGIN OPTIONS PRIVACY SETTINGS
@@ -749,6 +750,7 @@ loadAuthenticationConfig().catch(e => console.error("thunderbird-mcp options:", 
 loadAccountAccess().catch(e => console.error("thunderbird-mcp options:", "loadAccountAccess failed:", e));
 loadToolAccess().catch(e => console.error("thunderbird-mcp options:", "loadToolAccess failed:", e));
 loadSkipReviewPref().catch(e => console.error("thunderbird-mcp options:", "loadSkipReviewPref failed:", e));
+loadAttendeeFreeEventsPref().catch(e => console.error("thunderbird-mcp options:", "loadAttendeeFreeEventsPref failed:", e));
 loadFilterSendActionsPref().catch(e => console.error("thunderbird-mcp options:", "loadFilterSendActionsPref failed:", e));
 loadContactWritesPref().catch(e => console.error("thunderbird-mcp options:", "loadContactWritesPref failed:", e));
 loadPrivacySettings().catch(e => console.error("thunderbird-mcp options:", "loadPrivacySettings failed:", e));

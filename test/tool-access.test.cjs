@@ -3,6 +3,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { loadPrivacyRuntime } = require("./helpers/privacy-access.cjs");
 
 // ── Helpers that mirror production logic ──────────────────────────────
 
@@ -79,16 +80,21 @@ const ALL_TOOLS = [
   { name: "getMessages", group: "messages", crud: "read" },
   { name: "getMessageHeaders", group: "messages", crud: "read" },
   { name: "batchGetMessageHeaders", group: "messages", crud: "read" },
+  { name: "searchByThread", group: "messages", crud: "read" },
+  { name: "getUnsubscribeInfo", group: "messages", crud: "read" },
   { name: "searchAttachments", group: "messages", crud: "read" },
+  { name: "getAttachmentContent", group: "messages", crud: "read" },
   { name: "getRecentMessages", group: "messages", crud: "read" },
   { name: "displayMessage", group: "messages", crud: "read" },
   { name: "refreshFolder", group: "messages", crud: "read" },
+  { name: "repairFolder", group: "messages", crud: "update" },
   { name: "sendMail", group: "messages", crud: "create" },
   { name: "replyToMessage", group: "messages", crud: "create" },
   { name: "forwardMessage", group: "messages", crud: "create" },
   { name: "updateMessage", group: "messages", crud: "update" },
   { name: "deleteMessages", group: "messages", crud: "delete" },
   { name: "saveDraft", group: "messages", crud: "create" },
+  { name: "updateDraft", group: "messages", crud: "update" },
   { name: "dryRunCompose", group: "messages", crud: "read" },
   { name: "createFolder", group: "folders", crud: "create" },
   { name: "createVirtualFolder", group: "folders", crud: "create" },
@@ -123,6 +129,21 @@ const ALL_TOOLS = [
 ];
 
 // ── Tests ─────────────────────────────────────────────────────────────
+
+describe("updateDraft tool access", () => {
+  for (const disabledTool of ["saveDraft", "updateDraft"]) {
+    it(`enforces the draft access policy when ${disabledTool} is disabled`, async () => {
+      const runtime = loadPrivacyRuntime({ initial: { PREF_DISABLED_TOOLS: JSON.stringify([disabledTool]) } });
+      const { result } = await runtime.http("tools/list");
+      assert.ok(!result.tools.some(tool => tool.name === "updateDraft"));
+      const call = await runtime.http("tools/call", { name: "updateDraft", arguments: {} });
+      assert.match(call.error.message, /Tool is disabled/);
+      const option = (await runtime.options.getToolAccessConfig()).tools.find(tool => tool.name === "updateDraft");
+      assert.equal(option.enabled, false);
+      assert.equal(option.configuredEnabled, disabledTool === "saveDraft");
+    });
+  }
+});
 
 describe("Tool access: getDisabledTools", () => {
   it("empty pref returns empty array (all enabled)", () => {

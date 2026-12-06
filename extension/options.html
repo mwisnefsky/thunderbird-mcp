@@ -217,7 +217,7 @@
     </li>
   </ul>
   <p class="mode-note" id="listenAllWarning" style="display:none; color: #d70022;">
-    Warning: this exposes the MCP server to every device on your local network over plain HTTP.
+    Warning: this binds the MCP server to all IPv4 interfaces (0.0.0.0) over plain HTTP.
     The authentication token and mail content travel in clear text on the LAN and can be read by
     anyone able to observe the traffic. Enable only on trusted networks.
   </p>
@@ -312,14 +312,14 @@
 <div class="section">
   <h2>Authentication</h2>
   <div class="token-row">
-    <label for="currentAuthToken">Current session token:</label>
+    <label for="currentAuthToken">Active token:</label>
     <input type="text" id="currentAuthToken" readonly placeholder="Not available">
     <button id="copyAuthTokenBtn" disabled>Copy</button>
     <span id="copyAuthTokenStatus" class="save-status"></span>
   </div>
   <p class="mode-note warning-note">
     Stable token mode keeps the same token across restarts. If the connection file leaks,
-    the token stays valid until you regenerate or clear it. Changes apply next time the MCP server starts.
+    the token stays valid until you regenerate or clear it. Saving or clearing a stable token restarts the MCP listener and updates the active token immediately.
     The stored stable token is cleared on uninstall only while the add-on is enabled (best effort).
     If you disable the add-on before uninstalling, regenerate the token before using it again.
   </p>
@@ -351,9 +351,10 @@
   <p class="mode-note">
     This setting is enabled by default. While enabled, MCP clients requesting
     <code>skipReview: true</code> on sendMail, replyToMessage, forwardMessage,
-    createEvent, or createTask are rejected; the review window or dialog remains
-    available. Scheduling delivery through Send Later with <code>saveDraft</code>
-    and <code>sendAt</code> is also rejected; plain drafts remain available.
+    or createTask are rejected. Event creation requires review unless the
+    calendar option below applies. Scheduling delivery through Send Later with
+    <code>saveDraft</code> and <code>sendAt</code> is also rejected; plain drafts
+    remain available.
     Re-enabling this block does not cancel already scheduled drafts.
     Adding event attendees is blocked. Events with attendees other
     than the calendar user are read-only through MCP: updates and deletions,
@@ -376,13 +377,31 @@
     <li>
       <label>
         <input type="checkbox" id="blockSkipReview">
-        <span>Block <code>skipReview</code> (default) -- require review for mail, events, and tasks</span>
+        <span>Block <code>skipReview</code> (default)</span>
       </label>
     </li>
   </ul>
   <div class="save-row">
     <button id="saveSkipReviewBtn" disabled>Save</button>
     <span id="saveSkipReviewStatus" class="save-status"></span>
+  </div>
+  <h3>Calendar Safety</h3>
+  <p class="mode-note">
+    Off by default. While Block <code>skipReview</code> is on, this option lets
+    MCP clients use <code>skipReview: true</code> only with attendee-free
+    <code>createEvent</code> calls.
+  </p>
+  <ul class="account-list">
+    <li>
+      <label>
+        <input type="checkbox" id="allowSkipReviewAttendeeFreeEvents" disabled>
+        <span>Allow attendee-free events to skip review</span>
+      </label>
+    </li>
+  </ul>
+  <div class="save-row">
+    <button id="saveAttendeeFreeEventsBtn" disabled>Save</button>
+    <span id="saveAttendeeFreeEventsStatus" class="save-status" role="status"></span>
   </div>
 </div>
 

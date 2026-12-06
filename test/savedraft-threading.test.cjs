@@ -54,6 +54,8 @@ function loadSaveDraft(options = {}) {
 
   const sandbox = {
     Ci,
+    refreshTimer: () => ({ cancel() {} }),
+    getMessageReadAccessError: () => null,
     Services: { prefs: makeDirectSendPrefs(options.prefs) },
     MailServices: { headerParser: options.headerParser || SEND_LATER_HEADER_PARSER },
     Date: clock.Date,
@@ -74,6 +76,7 @@ function loadSaveDraft(options = {}) {
       return body || "";
     },
     getAccessibleFolder: uri => ({ folder: { URI: uri } }),
+    materializeAttachmentDescs: descs => descs,
     filePathsToAttachDescs() {
       calls.attachments++;
       return { descs: [], failed: [] };
@@ -87,8 +90,10 @@ function loadSaveDraft(options = {}) {
 
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("CUSTOM HEADER HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
     snippet("TWO DIGIT PADDING"),
     snippet("DIRECT SEND ENCRYPTION GUARD"),
+    snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("DRAFT HELPERS"),
     snippet("SAVE DRAFT TOOL"),
     snippet("TOOL CALL DISPATCH"),

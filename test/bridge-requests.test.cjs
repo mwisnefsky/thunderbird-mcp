@@ -5,11 +5,14 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const { Agent } = require('node:http');
+const net = require('node:net');
 const path = require('node:path');
 const vm = require('node:vm');
 
 const bridgePath = path.resolve(__dirname, '../mcp-bridge.cjs');
 const source = fs.readFileSync(bridgePath, 'utf8');
+const PINNED_FILE = '/configured/connection.json';
 
 function snippet(name) {
   const start = source.indexOf(`// BEGIN ${name}`);
@@ -25,13 +28,18 @@ function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths
   let candidateIndex = 0;
   const runtime = {
     Buffer,
+    URL,
+    net,
     setTimeout,
     process: { platform: process.platform },
     inlineAttachmentPaths,
     cachedCandidateList: Array.from({ length: candidates }, (_, index) => ({
       data: { port: 21000 + index, token: 'a'.repeat(64), profileRoots: profileRoots[index] },
     })),
-    THUNDERBIRD_HOSTS: ['127.0.0.1'],
+    LOOPBACK_HOST: '127.0.0.1',
+    HOST_ENV: 'THUNDERBIRD_MCP_HOST',
+    CONNECTION_FILE_ENV: 'THUNDERBIRD_MCP_CONNECTION_FILE',
+    ADDON_DISABLED_HINT: 'The add-on may be disabled in Thunderbird',
     CONNECTION_MAX_RETRIES: 0,
     CONNECTION_RETRY_DELAY_MS: 1000,
     readConnectionInfo: () => candidateIndex < candidates
@@ -45,6 +53,7 @@ function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths
     buildConnectionDiscoveryErrorMessage: () => 'Connection discovery failed',
     sanitizeJson: (data) => data,
     http: {
+      Agent,
       request(options, onResponse) {
         const request = new EventEmitter();
         request.options = options;
@@ -113,14 +122,50 @@ const mailOperations = [
   ['replyToMessage', { skipReview: 'true' }, /Sent folder and the Outbox/],
   ['forwardMessage', { skipReview: 'true' }, /Sent folder and the Outbox/],
   ['saveDraft', {}, /Drafts/],
+  ['updateDraft', {}, /Drafts/],
   ['replyToMessage', { saveAsDraft: true }, /Drafts/],
   ['replyToMessage', { saveAsDraft: 'true' }, /Drafts/],
 ];
 
 describe('bridge request outcomes', () => {
+  it('refuses to discover connections when a host is configured without a pin', async () => {
+    const { runtime, requests } = loadRequests();
+    runtime.readConnectionInfo = () => assert.fail('Unexpected discovery');
+    await assert.rejects(runtime.forwardToThunderbird(toolCall('getMessage'), {
+      host: 'thunderbird.invalid', connectionFile: ' ',
+    }), /THUNDERBIRD_MCP_HOST requires a pinned THUNDERBIRD_MCP_CONNECTION_FILE/);
+    assert.equal(requests.length, 0);
+  });
+
+  it('names the host variable on DNS failures without retrying', async () => {
+    const { runtime, requests } = loadRequests();
+    const pending = runtime.forwardToThunderbird(toolCall('getMessage'), {
+      host: 'thunderbird.invalid', connectionFile: PINNED_FILE,
+    });
+    requests[0].emit('error', Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }));
+    await assert.rejects(pending, /DNS lookup failed for THUNDERBIRD_MCP_HOST/);
+    assert.equal(requests.length, 1);
+  });
+
+  it('suggests Listen on all interfaces only for a refused non-loopback host', async () => {
+    for (const host of ['127.0.0.1', '::1', '0:0:0:0:0:0:0:1', 'localhost', 'thunderbird.invalid']) {
+      const { runtime, requests } = loadRequests();
+      const pending = runtime.forwardToThunderbird(toolCall('getMessage'), { host, connectionFile: PINNED_FILE });
+      requests[0].emit('error', Object.assign(new Error('ECONNREFUSED'), { code: 'ECONNREFUSED' }));
+      await assert.rejects(pending, error => {
+        assert.match(error.message, /ECONNREFUSED/);
+        assert.equal(error.message.includes('Listen on all interfaces'), host === 'thunderbird.invalid');
+        return true;
+      });
+    }
+  });
+
   it('preflights against verified profile metadata and preserves paths across candidate retries', async () => {
-    const profile = process.platform === 'win32' ? 'D:/profile' : '/profile';
-    const otherProfile = process.platform === 'win32' ? 'D:/other-profile' : '/other-profile';
+    const windows = process.platform === 'win32';
+    const drive = windows ? 'D:' : '';
+    const profile = drive + '/profile';
+    const otherProfile = drive + '/other-profile';
+    const expectedRoots = [profile, otherProfile].map(root => (windows ? root.toLowerCase() : root) + '/');
     const conversions = [];
     const { runtime, requests } = loadRequests({
       candidates: 2,
@@ -134,7 +179,7 @@ describe('bridge request outcomes', () => {
     const pending = runtime.forwardToThunderbird(message);
     await new Promise(setImmediate);
     assert.deepEqual(conversions[0].attachments, ['/documents/report.pdf']);
-    assert.deepEqual(new Set(conversions[0].roots), new Set([profile + '/', otherProfile + '/']));
+    assert.deepEqual(new Set(conversions[0].roots), new Set(expectedRoots));
     connect(requests[0], { pending: true });
     requests[0].emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
     await new Promise(setImmediate);
@@ -144,6 +189,55 @@ describe('bridge request outcomes', () => {
     assert.equal(JSON.parse(requests[1].data).params.arguments.attachments[0].base64, 'QQ==');
     finishResponse(requests[1]);
     await pending;
+  });
+
+  it('inlines updateDraft addAttachments before forwarding and keeps the original argument', async () => {
+    const field = 'addAttachments';
+    const original = ['/documents/report.pdf'];
+    const inlined = [{ name: 'report.pdf', base64: 'QQ==' }];
+    const { runtime, requests } = loadRequests({
+      inlineAttachmentPaths: async (args, options) => {
+        assert.deepEqual([...options.fields], [field]);
+        assert.deepEqual(args[field], original);
+        args[field] = inlined;
+      },
+    });
+    const message = toolCall('updateDraft', { [field]: original, removeAttachments: ['old.txt'] });
+    const pending = runtime.forwardToThunderbird(message);
+    await new Promise(setImmediate);
+    assert.deepEqual(message.params.arguments[field], original);
+    assert.deepEqual(JSON.parse(requests[0].data).params.arguments, { [field]: inlined, removeAttachments: ['old.txt'] });
+    finishResponse(requests[0]);
+    await pending;
+  });
+
+  it('runs one combined inlining preflight and refuses oversized serialized image requests before HTTP', async () => {
+    const inputImages = [{ cid: 'image', path: '/documents/image.png' }];
+    let conversions = 0;
+    const { runtime, requests } = loadRequests({
+      inlineAttachmentPaths: async (args, { fields }) => {
+        conversions++;
+        assert.deepEqual([...fields], ['attachments', 'inlineImages']);
+        assert.deepEqual(args.inlineImages, inputImages);
+        const base64 = 'AAAA'.repeat(Math.ceil(13 * 1024 * 1024 / 3));
+        args.attachments = [{ name: 'document.txt', base64 }];
+        args.inlineImages = [{ name: 'image.png', cid: 'image', base64 }];
+      },
+    });
+    const result = await runtime.forwardToThunderbird(toolCall('sendMail', {
+      attachments: ['/documents/document.txt'], inlineImages: inputImages,
+    }));
+    assert.equal(conversions, 1);
+    assert.equal(result.error.code, -32602);
+    assert.match(result.error.message, /32 MiB JSON limit/);
+    assert.equal(requests.length, 0);
+  });
+
+  it('measures serialized request bytes as UTF-8 before HTTP', async () => {
+    const { runtime, requests } = loadRequests();
+    const result = await runtime.forwardToThunderbird(toolCall('sendMail', { body: 'é'.repeat(16 * 1024 * 1024) }));
+    assert.match(result.error.message, /32 MiB JSON limit/);
+    assert.equal(requests.length, 0);
   });
 
   it('returns attachment refusals without sending an HTTP request', async () => {

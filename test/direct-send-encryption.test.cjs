@@ -138,7 +138,6 @@ function loadEncryptionTools(options = {}) {
     filePathsToAttachDescs: attachments.convert,
     materializeAttachmentDescs: attachments.materialize,
     descsToMsgAttachments: attachments.toNative,
-    buildBodyWithSignature: body => body,
     getDirectQuoteContent: () => ({ body: "Original text" }),
     getReplyAllCcRecipients: () => "",
     rawMessageHasForwardableParts: () => false,
@@ -146,7 +145,7 @@ function loadEncryptionTools(options = {}) {
     isPrivacyOptInEnabled: () => false,
     async openComposeWindowWithCustomizations(...args) {
       calls.reviews++;
-      return args[10] ? args[10]({}) : { success: true };
+      return args[10]?.afterInsert?.({}) ?? { success: true };
     },
     async saveComposeWindowAsDraft() {
       calls.draftSaves++;
@@ -155,6 +154,8 @@ function loadEncryptionTools(options = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext([
+    snippet("OUTBOUND INLINE IMAGE HELPERS"), snippet("MIME CONTENT TYPE HELPER"), snippet("COMPOSE SIGNATURE HELPERS"), snippet("OUTBOUND ATTACHMENT LIMITS"),
+    snippet("BOUNDED REFRESH HELPERS"), snippet("MESSAGE ID LOOKUP HELPERS"),
     snippet("TWO DIGIT PADDING"),
     snippet("COMPOSE IDENTITY HELPER"), snippet("COMPOSE FORMAT HELPER"),
     snippet("DIRECT SEND ENCRYPTION GUARD"), snippet("DIRECT SEND ORIGINAL GUARD"),
@@ -359,7 +360,7 @@ describe("direct send identity policy changes while the original is being classi
           prefs: { [`${identityPrefix}openpgp_key_id`]: "ABCD" },
         });
         const pending = h.run(tool);
-        await Promise.resolve();
+        await new Promise(setImmediate);
         assert.equal(h.calls.mime, 1);
         assert.deepEqual(h.calls.created, { params: 0, fields: 0, compose: 0, sender: 0 });
         assert.equal(h.calls.sends.length, 0);
